@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, Iterable
 
 import httpx
 
@@ -137,6 +137,33 @@ class OikbClient:
         resp.raise_for_status()
         data = resp.json()
         return data.get("files", [])
+
+    def failed_upload_counts(self, filenames: Iterable[str]) -> dict[tuple[str, str], int]:
+        """Count OWUI files whose processing FAILED, keyed by (name, file_hash).
+
+        OWUI accepts ``POST /files/`` with 200 and extracts asynchronously, so a
+        failure (extractor timeout, empty content) never reaches the uploader;
+        it is only visible afterwards as ``data.status == "failed"`` on the file
+        record. One ``/files/search`` call per name; the search is a glob, so
+        results are filtered to the exact name. 404 means "no such file".
+        """
+        counts: dict[tuple[str, str], int] = {}
+        for name in set(filenames):
+            resp = self._http.get(
+                "/files/search",
+                params={"filename": name, "content": "false", "limit": 1000},
+            )
+            if resp.status_code == 404:
+                continue
+            resp.raise_for_status()
+            for f in resp.json() or []:
+                meta = f.get("meta") or {}
+                data = f.get("data") or {}
+                if meta.get("name") != name or data.get("status") != "failed":
+                    continue
+                key = (name, str(meta.get("file_hash") or ""))
+                counts[key] = counts.get(key, 0) + 1
+        return counts
 
     def present_filenames(self, kb_id: str, window_s: float = 900.0) -> set[str]:
         """Filenames already in this KB, or uploaded-but-not-yet-linked (in-flight).
