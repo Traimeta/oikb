@@ -309,6 +309,7 @@ async def _run_entry_locked(entry: dict, dry_run: bool = False) -> dict | None:
             quiet=True,
             manifest_filter=mf,
             concurrency=entry.get("concurrency", 1),
+            source_name=entry.get("name", source),
         )
         client.close()
 

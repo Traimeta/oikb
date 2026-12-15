@@ -149,6 +149,7 @@ def run_sync(
     quiet: bool = False,
     manifest_filter: Callable[[list[ManifestEntry]], list[ManifestEntry]] | None = None,
     concurrency: int = 1,
+    source_name: str | None = None,
 ) -> SyncResult:
     """Execute a full incremental sync.
 
@@ -166,7 +167,7 @@ def run_sync(
     try:
         return _run_sync_inner(
             client, connector, kb_id, dry_run, verbose, quiet,
-            manifest_filter, concurrency, result,
+            manifest_filter, concurrency, result, source_name,
         )
     finally:
         connector.close()
@@ -219,6 +220,7 @@ def _run_sync_inner(
     manifest_filter: Callable[[list[ManifestEntry]], list[ManifestEntry]] | None,
     concurrency: int,
     result: SyncResult,
+    source_name: str | None = None,
 ) -> SyncResult:
     """Inner sync logic, separated for clean connector cleanup."""
     show_progress = not quiet and not dry_run
@@ -309,10 +311,10 @@ def _run_sync_inner(
             result.held = held_added + held_mod
             for display in result.held:
                 _log.warning(
-                    "Holding %s: OWUI failed to process this exact content "
+                    "Holding [%s] %s: OWUI failed to process this exact content "
                     "%d+ times within %ds; skipped until the file changes or "
                     "those failures age out",
-                    display, MAX_FAILED_ATTEMPTS, FAILED_HOLD_WINDOW_S,
+                    source_name or "?", display, MAX_FAILED_ATTEMPTS, FAILED_HOLD_WINDOW_S,
                 )
 
     if show_progress:

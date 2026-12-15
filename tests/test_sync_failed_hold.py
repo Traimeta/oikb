@@ -234,3 +234,28 @@ def test_run_sync_lookup_failure_never_blocks_sync():
 
     assert upload.called
     assert result.added == 1
+
+
+def _held_message(caplog, **kwargs) -> str:
+    _mock_owui(
+        diff={"added": [{"filename": "big.pdf", "path": ""}]},
+        search_hits=[_failed("big.pdf", "h1")] * 3,
+    )
+    conn = _FakeConnector([ManifestEntry("big.pdf", "", "h1", 6_000_000)])
+    with caplog.at_level("WARNING", logger="oikb.sync"):
+        run_sync(OikbClient(_URL, "tok"), conn, _KB, quiet=True, **kwargs)
+    msgs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Holding")]
+    assert len(msgs) == 1
+    return msgs[0]
+
+
+@respx.mock
+def test_holding_warning_names_the_source(caplog):
+    msg = _held_message(caplog, source_name="SO26M1-RB")
+    assert msg.startswith("Holding [SO26M1-RB] big.pdf: OWUI failed to process")
+
+
+@respx.mock
+def test_holding_warning_without_source_name_uses_placeholder(caplog):
+    msg = _held_message(caplog)
+    assert msg.startswith("Holding [?] big.pdf: OWUI failed to process")
