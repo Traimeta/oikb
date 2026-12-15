@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import click
@@ -25,6 +27,15 @@ from oikb.connectors import BaseConnector, ManifestEntry
 
 # Stderr console for progress output (keeps stdout clean for piping).
 _console = Console(stderr=True)
+_log = logging.getLogger("oikb.sync")
+
+# Stop re-uploading a file once OWUI has failed to process this exact content
+# (same name + hash) this many times. The hold lifts by itself when the source
+# file changes, or when the failures age out of FAILED_HOLD_WINDOW_S.
+MAX_FAILED_ATTEMPTS = int(os.environ.get("OIKB_MAX_FAILED_ATTEMPTS", "3"))
+# Only failures newer than this count, so unchanged content gets a fresh set of
+# attempts after a quiet period (recovers files held during an outage).
+FAILED_HOLD_WINDOW_S = float(os.environ.get("OIKB_FAILED_HOLD_WINDOW_S", "86400"))
 
 
 @dataclass
@@ -38,6 +49,7 @@ class SyncResult:
     dirs_created: int = 0
     dirs_removed: int = 0
     errors: list[str] | None = None
+    held: list[str] = field(default_factory=list)
 
     @property
     def total_changes(self) -> int:
@@ -57,6 +69,8 @@ class SyncResult:
             parts.append(f"{self.dirs_created} dirs created")
         if self.dirs_removed:
             parts.append(f"{self.dirs_removed} dirs removed")
+        if self.held:
+            parts.append(f"{len(self.held)} held")
         return ", ".join(parts) if parts else "nothing to do"
 
 
@@ -135,6 +149,7 @@ def run_sync(
     quiet: bool = False,
     manifest_filter: Callable[[list[ManifestEntry]], list[ManifestEntry]] | None = None,
     concurrency: int = 1,
+    source_name: str | None = None,
 ) -> SyncResult:
     """Execute a full incremental sync.
 
@@ -152,10 +167,47 @@ def run_sync(
     try:
         return _run_sync_inner(
             client, connector, kb_id, dry_run, verbose, quiet,
-            manifest_filter, concurrency, result,
+            manifest_filter, concurrency, result, source_name,
         )
     finally:
         connector.close()
+
+
+def _filter_already_present(
+    added: list[dict[str, Any]], present: set[str]
+) -> tuple[list[dict[str, Any]], int]:
+    """Drop 'added' entries whose filename is already present or in-flight in
+    the KB (idempotency guard against overlapping syncs).
+
+    Returns (kept, skipped_count).
+    """
+    kept = [a for a in added if a.get("filename") not in present]
+    return kept, len(added) - len(kept)
+
+
+def _hold_failed(
+    entries: list[dict[str, Any]],
+    checksums: dict[tuple[str, str], str],
+    failed_counts: dict[tuple[str, str], int],
+    threshold: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Drop entries whose current content has failed OWUI processing
+    ``threshold`` times or more.
+
+    ``checksums`` maps (path, filename) → current source checksum;
+    ``failed_counts`` maps (filename, file_hash) → failed OWUI records.
+    Returns (kept, held display paths).
+    """
+    kept: list[dict[str, Any]] = []
+    held: list[str] = []
+    for e in entries:
+        name, path = e.get("filename", ""), e.get("path", "")
+        checksum = checksums.get((path, name), "")
+        if failed_counts.get((name, checksum), 0) >= threshold:
+            held.append(f"{path}/{name}" if path else name)
+        else:
+            kept.append(e)
+    return kept, held
 
 
 def _run_sync_inner(
@@ -168,6 +220,7 @@ def _run_sync_inner(
     manifest_filter: Callable[[list[ManifestEntry]], list[ManifestEntry]] | None,
     concurrency: int,
     result: SyncResult,
+    source_name: str | None = None,
 ) -> SyncResult:
     """Inner sync logic, separated for clean connector cleanup."""
     show_progress = not quiet and not dry_run
@@ -215,6 +268,54 @@ def _run_sync_inner(
     directory_map: dict[str, str] = diff.get("directory_map", {})
 
     result.unmodified = unmodified_count
+
+    # Idempotency guard: OWUI's /sync/diff marks a still-processing upload as
+    # "added", so an overlapping sync (a manual run during a daemon cycle, or a
+    # file slower to embed than the sync interval) re-uploads it → duplicate KB
+    # entries. Skip filenames already present or in-flight. Best-effort — a
+    # lookup failure must never block the sync.
+    if added:
+        try:
+            present = client.present_filenames(kb_id)
+        except Exception:  # noqa: BLE001
+            present = set()
+        added, skipped_present = _filter_already_present(added, present)
+        if skipped_present:
+            result.unmodified += skipped_present
+            if verbose:
+                click.echo(
+                    f"  Skipping {skipped_present} file(s) already present or in-flight",
+                    err=True,
+                )
+
+    # Failed-upload hold: OWUI processes uploads asynchronously, so a file it
+    # can never extract (too slow for the extractor, a scan with OCR off) looks
+    # like a successful upload here, reappears as "added" once it falls out of
+    # the in-flight window, and is re-uploaded every cycle forever (2026-12:
+    # 688x per file, 3.6 cores pinned for a week). Hold such files until their
+    # content changes. Filtering `modified` too keeps the working predecessor
+    # (its stale_file_id is only cleaned up when a replacement is uploaded).
+    # Best-effort, like the guard above: a lookup failure never blocks a sync.
+    if added or modified:
+        try:
+            failed = client.failed_upload_counts(
+                (e["filename"] for e in (*added, *modified)),
+                window_s=FAILED_HOLD_WINDOW_S,
+            )
+        except Exception:  # noqa: BLE001
+            failed = {}
+        if failed:
+            checksums = {(m.path, m.filename): m.checksum for m in manifest}
+            added, held_added = _hold_failed(added, checksums, failed, MAX_FAILED_ATTEMPTS)
+            modified, held_mod = _hold_failed(modified, checksums, failed, MAX_FAILED_ATTEMPTS)
+            result.held = held_added + held_mod
+            for display in result.held:
+                _log.warning(
+                    "Holding [%s] %s: OWUI failed to process this exact content "
+                    "%d+ times within %ds; skipped until the file changes or "
+                    "those failures age out",
+                    source_name or "?", display, MAX_FAILED_ATTEMPTS, FAILED_HOLD_WINDOW_S,
+                )
 
     if show_progress:
         parts = []
