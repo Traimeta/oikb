@@ -31,8 +31,11 @@ _log = logging.getLogger("oikb.sync")
 
 # Stop re-uploading a file once OWUI has failed to process this exact content
 # (same name + hash) this many times. The hold lifts by itself when the source
-# file changes; to retry unchanged content, delete its failed records in OWUI.
+# file changes, or when the failures age out of FAILED_HOLD_WINDOW_S.
 MAX_FAILED_ATTEMPTS = int(os.environ.get("OIKB_MAX_FAILED_ATTEMPTS", "3"))
+# Only failures newer than this count, so unchanged content gets a fresh set of
+# attempts after a quiet period (recovers files held during an outage).
+FAILED_HOLD_WINDOW_S = float(os.environ.get("OIKB_FAILED_HOLD_WINDOW_S", "86400"))
 
 
 @dataclass
@@ -294,7 +297,8 @@ def _run_sync_inner(
     if added or modified:
         try:
             failed = client.failed_upload_counts(
-                e["filename"] for e in (*added, *modified)
+                (e["filename"] for e in (*added, *modified)),
+                window_s=FAILED_HOLD_WINDOW_S,
             )
         except Exception:  # noqa: BLE001
             failed = {}
@@ -306,9 +310,9 @@ def _run_sync_inner(
             for display in result.held:
                 _log.warning(
                     "Holding %s: OWUI failed to process this exact content "
-                    "%d+ times; skipped until the file changes (or its failed "
-                    "records are deleted in OWUI)",
-                    display, MAX_FAILED_ATTEMPTS,
+                    "%d+ times within %ds; skipped until the file changes or "
+                    "those failures age out",
+                    display, MAX_FAILED_ATTEMPTS, FAILED_HOLD_WINDOW_S,
                 )
 
     if show_progress:
